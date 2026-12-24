@@ -10,10 +10,13 @@ final class MetricsEngine: @unchecked Sendable {
     static let systemInterval: TimeInterval = 2
     static let diskInterval: TimeInterval = 30
     static let processInterval: TimeInterval = 3
+    /// `top` her çalışmada ~0,33 sn CPU harcar; bellek değerleri yavaş değiştiği için seyrek çalıştırılır.
+    static let topInterval: TimeInterval = 60
 
     private let systemQueue = DispatchQueue(label: "com.smtbcn.macglance.system", qos: .utility)
     private let diskQueue = DispatchQueue(label: "com.smtbcn.macglance.disk", qos: .utility)
     private let processQueue = DispatchQueue(label: "com.smtbcn.macglance.process", qos: .utility)
+    private let topQueue = DispatchQueue(label: "com.smtbcn.macglance.top", qos: .utility)
 
     private let cpu = CPUSampler()
     private let memory = MemorySampler()
@@ -24,6 +27,7 @@ final class MetricsEngine: @unchecked Sendable {
     private var systemTimer: DispatchSourceTimer?
     private var diskTimer: DispatchSourceTimer?
     private var processTimer: DispatchSourceTimer?
+    private var topTimer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
 
     /// Geri çağrılar ana iş parçacığında çalışır.
@@ -60,6 +64,7 @@ final class MetricsEngine: @unchecked Sendable {
         systemTimer = nil
         diskTimer = nil
         processTimer = nil
+        topTimer = nil
         let center = NSWorkspace.shared.notificationCenter
         observers.forEach(center.removeObserver)
         observers = []
@@ -78,9 +83,18 @@ final class MetricsEngine: @unchecked Sendable {
                 timer.setEventHandler { [weak self] in self?.tickProcesses() }
                 processTimer = timer
                 timer.resume()
+
+                // Başka kullanıcıya/root'a ait süreçlerin belleği için ayrı ve seyrek `top`; panel açılınca hemen.
+                let top = DispatchSource.makeTimerSource(queue: topQueue)
+                top.schedule(deadline: .now(), repeating: Self.topInterval, leeway: .seconds(5))
+                top.setEventHandler { [weak self] in self?.processes.refreshTopMemory() }
+                topTimer = top
+                top.resume()
             } else {
                 processTimer?.cancel()
                 processTimer = nil
+                topTimer?.cancel()
+                topTimer = nil
             }
         }
     }
@@ -130,7 +144,8 @@ final class MetricsEngine: @unchecked Sendable {
     /// İki örnek arası `interval` bekleyip tüm ölçümleri tek seferde döndürür.
     static func measureOnce(interval: TimeInterval) -> DumpReport {
         let cpu = CPUSampler(), memory = MemorySampler(), io = DiskIOSampler()
-        let volumes = VolumeSampler(), processes = ProcessSampler(listSize: 10)
+        let volumes = VolumeSampler(), processes = ProcessSampler(listSize: 10, largestCount: 200)
+        processes.refreshTopMemory() // ilk çıktıda root süreç belleği hazır olsun
         _ = cpu.sample(); _ = io.sample(); _ = processes.sample()
         Thread.sleep(forTimeInterval: interval)
         let cpuReading = cpu.sample()

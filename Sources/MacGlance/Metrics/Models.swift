@@ -96,6 +96,9 @@ struct ProcessEntry: Codable, Equatable, Identifiable {
 struct ProcessReading: Codable, Equatable {
     var byCPU: [ProcessEntry]
     var byMemory: [ProcessEntry]
+    /// Belleğe göre en büyük tek tek süreçler (gruplanmamış). Yalnız tam tarama yapılan örneklerde dolu;
+    /// doğrulama (`--dump`) içindir.
+    var largest: [ProcessMember] = []
 }
 
 /// Her 2 sn'lik turda üretilen sistem ölçümü. CPU ve G/Ç ilk turda (fark yok) nil olur.

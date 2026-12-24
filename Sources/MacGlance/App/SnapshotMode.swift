@@ -65,6 +65,7 @@ enum SnapshotMode {
     private static func collect(into store: MetricsStore) {
         let cpu = CPUSampler(), memory = MemorySampler(), io = DiskIOSampler()
         let volumes = VolumeSampler(), processes = ProcessSampler()
+        processes.refreshTopMemory()
         _ = cpu.sample(); _ = io.sample(); _ = processes.sample()
         store.apply(disks: volumes.sample())
         for _ in 0..<12 {

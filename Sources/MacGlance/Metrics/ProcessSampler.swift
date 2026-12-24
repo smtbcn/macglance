@@ -165,17 +165,30 @@ final class ProcessSampler {
     private var previous: [ProcessKey: Double] = [:]
     private var previousTime: Double?
     private let listSize: Int
+    /// Doğrulama (`--dump`) için tek tek süreç listesinin uzunluğu; uygulamada 0 (kapalı).
+    private let largestCount: Int
     private let resolver = AppResolver()
 
     /// Footprint'i büyük (ama RSS'i küçük görünebilen: sanal makine gibi) süreçler.
     private var heavyPIDs = Set<Int32>()
+    /// proc_pid_rusage'ın başarısız olduğu (başka kullanıcıya/root'a ait) süreçler; tekrar denenmez.
+    private var rusageFailed = Set<ProcessKey>()
+    /// Bu süreçler için `top` çıktısından alınan bellek ve onun 256 MB üstü olanları.
+    private var resolvedTop: [ProcessKey: UInt64] = [:]
+    private var heavyFromTop = Set<Int32>()
+
+    /// `refreshTopMemory` (başka kuyruk) ile `sample` arasında paylaşılan tek durum.
+    private let lock = NSLock()
+    private var pendingTop: [Int32: UInt64]?
+    private var ownTopPID: Int32 = 0
     private var sampleCount = 0
     private var needsFullScan = true
     private static let heavyThreshold: UInt64 = 256 << 20
     private static let fullScanInterval = 10
 
-    init(listSize: Int = 10) {
+    init(listSize: Int = 10, largestCount: Int = 0) {
         self.listSize = listSize
+        self.largestCount = largestCount
     }
 
     func reset() {
@@ -192,6 +205,7 @@ final class ProcessSampler {
         let end = monotonicSeconds()
         let now = (start + end) / 2
         let raws = snapshot.processes
+        consumePendingTop(raws)
 
         var current: [ProcessKey: Double] = [:]
         current.reserveCapacity(raws.count)
@@ -206,7 +220,10 @@ final class ProcessSampler {
 
         sampleCount += 1
         if sampleCount % Self.fullScanInterval == 0 {
-            resolver.prune(keeping: Set(current.keys))
+            let alive = Set(current.keys)
+            resolver.prune(keeping: alive)
+            rusageFailed.formIntersection(alive)
+            if resolvedTop.count > alive.count { resolvedTop = resolvedTop.filter { alive.contains($0.key) } }
         }
 
         // Sorumlu sürecin yolu için pid dizini yalnız önbellek kaçırılınca (yeni süreç) kurulur.
@@ -240,23 +257,39 @@ final class ProcessSampler {
         // Bellek için pahalı olan proc_pid_rusage yalnız adaylara uygulanır; footprint'i büyük
         // süreçler (RSS'i küçük görünen sanal makineler) 10 örnekte bir tam taramayla bulunur.
         var footprints: [Int32: UInt64] = [:]
-        if needsFullScan || sampleCount % Self.fullScanInterval == 0 {
+        let fullScan = needsFullScan || sampleCount % Self.fullScanInterval == 0
+        if fullScan {
             needsFullScan = false
             heavyPIDs = []
-            for raw in raws {
+            for raw in raws where !rusageFailed.contains(raw.key) {
                 if let value = Self.footprint(pid: raw.pid) {
                     footprints[raw.pid] = value
                     if value >= Self.heavyThreshold { heavyPIDs.insert(raw.pid) }
+                } else {
+                    rusageFailed.insert(raw.key)
                 }
             }
+        }
+
+        /// Bellek: önce rusage footprint'i; başarısızsa (root/başka kullanıcı) `top` değeri, o da yoksa RSS.
+        func memoryValue(of raw: RawProcess) -> UInt64 {
+            if let value = footprints[raw.pid] { return value }
+            if !rusageFailed.contains(raw.key) {
+                if let value = Self.footprint(pid: raw.pid) {
+                    footprints[raw.pid] = value
+                    return value
+                }
+                rusageFailed.insert(raw.key)
+            }
+            return resolvedTop[raw.key] ?? raw.rssBytes
         }
 
         var candidateIDs = Set<String>()
         let all = Array(groups)
         for item in all.sorted(by: { $0.value.cpu > $1.value.cpu }).prefix(listSize) { candidateIDs.insert(item.key) }
         for item in all.sorted(by: { $0.value.rss > $1.value.rss }).prefix(listSize * 2) { candidateIDs.insert(item.key) }
-        if !heavyPIDs.isEmpty {
-            for item in all where item.value.indices.contains(where: { heavyPIDs.contains(raws[$0].pid) }) {
+        if !heavyPIDs.isEmpty || !heavyFromTop.isEmpty {
+            for item in all where item.value.indices.contains(where: { heavyPIDs.contains(raws[$0].pid) || heavyFromTop.contains(raws[$0].pid) }) {
                 candidateIDs.insert(item.key)
             }
         }
@@ -270,7 +303,7 @@ final class ProcessSampler {
             var memory: UInt64 = 0
             for index in group.indices {
                 let raw = raws[index]
-                let value = footprints[raw.pid] ?? Self.footprint(pid: raw.pid) ?? raw.rssBytes
+                let value = memoryValue(of: raw)
                 memory += value
                 members.append(ProcessMember(pid: raw.pid, name: snapshot.name(raw), cpu: cpuByIndex[index], memory: value))
             }
@@ -285,9 +318,20 @@ final class ProcessSampler {
                 members: members
             ))
         }
+        var largest: [ProcessMember] = []
+        if fullScan, largestCount > 0 {
+            let ranked = raws.indices
+                .map { (index: $0, memory: memoryValue(of: raws[$0])) }
+                .sorted { $0.memory > $1.memory }
+                .prefix(largestCount)
+            largest = ranked.map {
+                ProcessMember(pid: raws[$0.index].pid, name: snapshot.name(raws[$0.index]), cpu: cpuByIndex[$0.index], memory: $0.memory)
+            }
+        }
         return ProcessReading(
             byCPU: Array(entries.sorted { $0.cpu > $1.cpu }.prefix(listSize)),
-            byMemory: Array(entries.sorted { $0.memory > $1.memory }.prefix(listSize))
+            byMemory: Array(entries.sorted { $0.memory > $1.memory }.prefix(listSize)),
+            largest: largest
         )
     }
 
@@ -301,6 +345,87 @@ final class ProcessSampler {
         }
         guard result == 0, info.ri_phys_footprint > 0 else { return nil }
         return info.ri_phys_footprint
+    }
+
+    // MARK: top ile bellek (rusage'ın okuyamadığı süreçler için)
+
+    /// `top -l 1 -stats pid,mem` çalıştırıp pid -> bellek tablosunu bir sonraki `sample()` için bırakır.
+    /// Başka bir kuyruktan, seyrek çağrılır; çağıran bloklanır (ps örneklemesi ayrı kuyrukta sürer).
+    /// Takılırsa `timeout` sonunda top sonlandırılır.
+    func refreshTopMemory(timeout: TimeInterval = 10) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        process.arguments = ["-l", "1", "-stats", "pid,mem"]
+        process.environment = ["LC_ALL": "C", "LANG": "C"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return
+        }
+        lock.lock()
+        ownTopPID = process.processIdentifier
+        lock.unlock()
+
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        // Boru, waitUntilExit'ten önce okunur.
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+
+        lock.lock()
+        ownTopPID = 0
+        if process.terminationStatus == 0 {
+            let table = Self.parseTop(data)
+            if !table.isEmpty { pendingTop = table }
+        }
+        lock.unlock()
+    }
+
+    /// Satır: `<pid><ek: * vb.>  <sayı><B|K|M|G|T><+|->`. Üst bilgi satırları pid olmadığı için atlanır.
+    static func parseTop(_ data: Data) -> [Int32: UInt64] {
+        var table: [Int32: UInt64] = [:]
+        let text = String(decoding: data, as: UTF8.self)
+        for line in text.split(separator: "\n") {
+            let tokens = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard tokens.count >= 2 else { continue }
+            let pidText = tokens[0].prefix { $0.isNumber }
+            guard !pidText.isEmpty, let pid = Int32(pidText) else { continue }
+            var memoryText = tokens[1]
+            while let last = memoryText.last, last == "+" || last == "-" { memoryText.removeLast() }
+            guard let unit = memoryText.last else { continue }
+            let multiplier: Double
+            switch unit {
+            case "B": multiplier = 1
+            case "K": multiplier = 1024
+            case "M": multiplier = 1_048_576
+            case "G": multiplier = 1_073_741_824
+            case "T": multiplier = 1_099_511_627_776
+            default: continue
+            }
+            guard let number = Double(memoryText.dropLast()) else { continue }
+            table[pid] = UInt64(number * multiplier)
+        }
+        return table
+    }
+
+    /// Yeni top sonucunu pid + başlangıç anahtarına bağlar (pid yeniden kullanımına karşı).
+    private func consumePendingTop(_ raws: [RawProcess]) {
+        lock.lock()
+        let pending = pendingTop
+        pendingTop = nil
+        lock.unlock()
+        guard let pending else { return }
+        var heavy = Set<Int32>()
+        for raw in raws {
+            guard let value = pending[raw.pid] else { continue }
+            resolvedTop[raw.key] = value
+            if value >= Self.heavyThreshold { heavy.insert(raw.pid) }
+        }
+        heavyFromTop = heavy
     }
 
     private func runPS() -> PSSnapshot? {
@@ -320,15 +445,18 @@ final class ProcessSampler {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
-        // Kendi ps sürecimiz listeden çıkarılır.
+        // Kendi başlattığımız ps ve top süreçleri listeden çıkarılır (kullanıcının kendi top'u kalır).
         let bytes = [UInt8](data)
-        let processes = Self.parse(bytes: bytes, excluding: process.processIdentifier)
+        lock.lock()
+        let excluded: Set<Int32> = [process.processIdentifier, ownTopPID]
+        lock.unlock()
+        let processes = Self.parse(bytes: bytes, excluding: excluded)
         return processes.isEmpty ? nil : PSSnapshot(bytes: bytes, processes: processes)
     }
 
     /// Bayt düzeyinde ayrıştırma (satır başına String üretmez).
     /// Satır: `pid cputime rss <lstart: 5 sözcük> comm` (comm boşluk içerebilir).
-    private static func parse(bytes: [UInt8], excluding ownPS: Int32) -> [RawProcess] {
+    private static func parse(bytes: [UInt8], excluding excluded: Set<Int32>) -> [RawProcess] {
         let space = UInt8(ascii: " ")
         let newline = UInt8(ascii: "\n")
         var result: [RawProcess] = []
@@ -391,7 +519,7 @@ final class ProcessSampler {
             while position < count, bytes[position] != newline { position += 1 }
             var pathEnd = position
             while pathEnd > pathStart, bytes[pathEnd - 1] == space { pathEnd -= 1 }
-            if pathEnd > pathStart, Int32(truncatingIfNeeded: pid) != ownPS, pid != 0 {
+            if pathEnd > pathStart, !excluded.contains(Int32(truncatingIfNeeded: pid)), pid != 0 {
                 result.append(RawProcess(
                     key: ProcessKey(pid: Int32(truncatingIfNeeded: pid), startHash: hash),
                     cpuSeconds: cpuSeconds,

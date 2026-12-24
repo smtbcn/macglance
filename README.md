@@ -19,6 +19,9 @@ Arayüz Türkçedir. Dış bağımlılık yoktur (Swift Package, SwiftUI + AppKi
 İşlem gruplaması sistemin "sorumlu süreç" bilgisini (`responsibility_get_pid_responsible_for_pid`, belgesiz bir işlev)
 kullanır; bulunamazsa süreçler kendi adıyla listelenir.
 
+Başka kullanıcıya ya da root'a ait süreçlerde (WindowServer gibi) `proc_pid_rusage` okunamadığından bellek değeri,
+işlem listesi görünürken en fazla dakikada bir çalışan `top -l 1 -stats pid,mem` çıktısından alınır; değer yoksa RSS'e düşülür.
+
 Ölçümler Etkinlik Monitörü ile aynı tanımları kullanır: kullanılan bellek = uygulama + sabit +
 sıkıştırılmış; işlem CPU'su tek çekirdek = %100.
 

@@ -3,7 +3,16 @@ import Combine
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let settings = Settings()
+    private let settings: Settings
+
+    /// Test için: MACGLANCE_DEFAULTS_SUITE ayrı bir tercih alanı kullanır (gerçek tercihlere dokunulmaz),
+    /// MACGLANCE_ALLOW_MULTIPLE=1 tek örnek korumasını atlar (kurulu kopya çalışırken derleme kopyasını denemek için).
+    override init() {
+        let environment = ProcessInfo.processInfo.environment
+        let suite = environment["MACGLANCE_DEFAULTS_SUITE"].flatMap { UserDefaults(suiteName: $0) }
+        settings = Settings(defaults: suite ?? .standard)
+        super.init()
+    }
     private let store = MetricsStore()
     private let loginItem = LoginItem()
     private let engine = MetricsEngine()
@@ -14,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Aynı anda tek örnek: ikincisi sessizce kapanır.
-        if let bundleID = Bundle.main.bundleIdentifier {
+        if ProcessInfo.processInfo.environment["MACGLANCE_ALLOW_MULTIPLE"] != "1", let bundleID = Bundle.main.bundleIdentifier {
             let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .filter { $0 != NSRunningApplication.current }
             if !others.isEmpty {
